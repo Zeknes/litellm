@@ -553,13 +553,20 @@ def _customer_spend_where(level: _CustomerHierarchyLevel, entity_id: str) -> Map
 def _spend_tables_left_to_send(
     transactions: DBSpendUpdateTransactions,
     committed: Sequence[_SpendTableName],
-    failure: Exception,
+    failure: BaseException,
+    *,
+    requeue_in_flight: bool | None = None,
 ) -> DBSpendUpdateTransactions | None:
     in_flight: Final[_SpendTableName | None] = (
         _SPEND_TABLE_COMMIT_ORDER[len(committed)] if len(committed) < len(_SPEND_TABLE_COMMIT_ORDER) else None
     )
+    can_requeue_in_flight: Final = (
+        requeue_in_flight
+        if requeue_in_flight is not None
+        else (isinstance(failure, Exception) and db_write_failure_is_requeue_safe(failure))
+    )
     dropped: Final[frozenset[_SpendTableName]] = (
-        frozenset() if in_flight is None or db_write_failure_is_requeue_safe(failure) else frozenset({in_flight})
+        frozenset() if in_flight is None or can_requeue_in_flight else frozenset({in_flight})
     )
     if dropped and in_flight is not None:
         spend_db_error(
@@ -2425,6 +2432,50 @@ class DBSpendUpdateWriter:
             )
             await queue.add_update(transactions)
 
+    async def _flush_spend_update_batch(
+        self,
+        *,
+        db_spend_update_transactions: DBSpendUpdateTransactions,
+        prisma_client: PrismaClient,
+        n_retry_times: int,
+        proxy_logging_obj: ProxyLogging,
+        held_tag_items: Sequence[SpendUpdateQueueItem] = (),
+    ) -> None:
+        committed_spend_tables: Final[list[_SpendTableName]] = []  # mutable-ok: records committed tables
+        try:
+            await self._commit_spend_updates_to_db(
+                prisma_client=prisma_client,
+                n_retry_times=n_retry_times,
+                proxy_logging_obj=proxy_logging_obj,
+                db_spend_update_transactions=db_spend_update_transactions,
+                on_table_committed=committed_spend_tables.append,
+            )
+        except asyncio.CancelledError as e:
+            cancelled_left: Final = _spend_tables_left_to_send(
+                db_spend_update_transactions,
+                committed_spend_tables,
+                e,
+                requeue_in_flight=False,
+            )
+            if cancelled_left is not None:
+                self.spend_update_queue.restore_requeued_db_spend_update_transactions(cancelled_left)
+            raise
+        except Exception as e:  # noqa: BLE001  # uncommitted rows go back on the queue; the rest of the flush must run
+            left_to_send: Final = _spend_tables_left_to_send(db_spend_update_transactions, committed_spend_tables, e)
+            if left_to_send is not None:
+                requeued: Final = (
+                    self.spend_update_queue.restore_held_tag_spend(held_tag_items)
+                    if held_tag_items and left_to_send.get("tag_list_transactions")
+                    else await self.spend_update_queue.requeue_db_spend_update_transactions(left_to_send)
+                )
+                spend_db_error(
+                    "Spend tracking - failed to commit spend updates. "
+                    "Re-queued %d entity increments for retry on next tick. Error: %s",
+                    requeued,
+                    str(e),
+                    exc=e,
+                )
+
     async def _commit_spend_updates_to_db_without_redis_buffer(
         self,
         prisma_client: PrismaClient,
@@ -2446,20 +2497,22 @@ class DBSpendUpdateWriter:
                 hold_timed_tag_spend=True
             )
         )
-        await self._commit_spend_updates_to_db(
+        await self._flush_spend_update_batch(
+            db_spend_update_transactions=db_spend_update_transactions,
             prisma_client=prisma_client,
             n_retry_times=n_retry_times,
             proxy_logging_obj=proxy_logging_obj,
-            db_spend_update_transactions=db_spend_update_transactions,
         )
         # tag spend goes last: reading tag creation times can be slow, and no other entity's spend may wait on it
-        await self._commit_spend_updates_to_db(
+        held_tag_transactions, held_tag_items = await self.spend_update_queue.flush_held_tag_spend_with_items(
+            _tag_creation_times_reader(prisma_client)
+        )
+        await self._flush_spend_update_batch(
+            db_spend_update_transactions=held_tag_transactions,
             prisma_client=prisma_client,
             n_retry_times=n_retry_times,
             proxy_logging_obj=proxy_logging_obj,
-            db_spend_update_transactions=await self.spend_update_queue.flush_held_tag_spend(
-                _tag_creation_times_reader(prisma_client)
-            ),
+            held_tag_items=held_tag_items,
         )
 
         ################## Daily Spend Update Transactions ##################

@@ -1,6 +1,7 @@
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from datetime import datetime
+from types import MappingProxyType
 from typing import Final, TypeAlias
 
 from litellm._logging import verbose_db_logger
@@ -44,6 +45,50 @@ def _since_tag_creation(
     return {**update, "response_cost": sum(counted)} if counted else None
 
 
+_ENTITY_TYPE_TO_DICT_KEY: Final[Mapping[Litellm_EntityType, str]] = MappingProxyType(
+    {
+        Litellm_EntityType.USER: "user_list_transactions",
+        Litellm_EntityType.END_USER: "end_user_list_transactions",
+        Litellm_EntityType.KEY: "key_list_transactions",
+        Litellm_EntityType.TEAM: "team_list_transactions",
+        Litellm_EntityType.TEAM_MEMBER: "team_member_list_transactions",
+        Litellm_EntityType.ORGANIZATION: "org_list_transactions",
+        Litellm_EntityType.ORGANIZATION_MEMBER: "org_member_list_transactions",
+        Litellm_EntityType.PROJECT: "project_list_transactions",
+        Litellm_EntityType.TAG: "tag_list_transactions",
+        Litellm_EntityType.AGENT: "agent_list_transactions",
+        Litellm_EntityType.MODEL_ACCESS_GROUP: "model_access_group_list_transactions",
+        Litellm_EntityType.CUSTOMER_ORG: "customer_org_list_transactions",
+        Litellm_EntityType.CUSTOMER_TEAM: "customer_team_list_transactions",
+        Litellm_EntityType.CUSTOMER_MEMBER: "customer_member_list_transactions",
+        Litellm_EntityType.APP: "app_list_transactions",
+        Litellm_EntityType.APP_GROUP: "app_group_list_transactions",
+        Litellm_EntityType.APP_GROUP_CUSTOMER_ORG: "app_group_customer_org_list_transactions",
+        Litellm_EntityType.APP_CUSTOMER_ORG: "app_customer_org_list_transactions",
+        Litellm_EntityType.APP_CUSTOMER_MEMBER: "app_customer_member_list_transactions",
+    }
+)
+_DICT_KEY_TO_ENTITY_TYPE: Final[Mapping[str, Litellm_EntityType]] = MappingProxyType(
+    {dict_key: entity_type for entity_type, dict_key in _ENTITY_TYPE_TO_DICT_KEY.items()}
+)
+
+
+def _iter_requeue_items(transactions: DBSpendUpdateTransactions) -> Iterator[SpendUpdateQueueItem]:
+    for dict_key, raw_txns in transactions.items():
+        entity_type = _DICT_KEY_TO_ENTITY_TYPE.get(dict_key)
+        if entity_type is None or not isinstance(raw_txns, dict):
+            continue
+        txns: dict[object, object] = raw_txns  # mutable-ok: read-only view of TypedDict entry
+        for entity_id, response_cost in txns.items():
+            if not isinstance(entity_id, str) or not isinstance(response_cost, int | float):
+                continue
+            yield {
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "response_cost": float(response_cost),
+            }
+
+
 class SpendUpdateQueue(BaseUpdateQueue):
     """
     In memory buffer for spend updates that should be committed to the database
@@ -56,6 +101,8 @@ class SpendUpdateQueue(BaseUpdateQueue):
         self.update_queue: asyncio.Queue[SpendUpdateQueueItem] = asyncio.Queue(maxsize=LITELLM_ASYNCIO_QUEUE_MAXSIZE)
         # tag spend waiting for its tag's creation time, kept outside the queue because the queue may fill up
         self._held_tag_spend: tuple[SpendUpdateQueueItem, ...] = ()
+        # failed uncommitted aggregates kept outside the bounded queue so requeuing never deadlocks the writer
+        self._requeued_spend: tuple[SpendUpdateQueueItem, ...] = ()
 
     async def flush_and_get_aggregated_db_spend_update_transactions(
         self,
@@ -66,29 +113,39 @@ class SpendUpdateQueue(BaseUpdateQueue):
         With ``hold_timed_tag_spend``, tag spend that carries a billing time is held back for
         ``flush_held_tag_spend``, so no other entity's spend waits on the read of tag creation times.
         """
+        requeued: Final = self._requeued_spend
+        self._requeued_spend = ()
         drained: Final[list[SpendUpdateQueueItem]] = (  # mutable-ok: the drained queue, only read here
             await self.flush_all_updates_from_in_memory_queue()
         )
-        held: Final = tuple(update for update in drained if hold_timed_tag_spend and _has_timed_tag_spend(update))
+        combined: Final[list[SpendUpdateQueueItem]] = [*requeued, *drained]  # mutable-ok: local combined batch
+        held: Final = tuple(update for update in combined if hold_timed_tag_spend and _has_timed_tag_spend(update))
         self._held_tag_spend = (*self._held_tag_spend, *held)
-        updates: Final = [update for update in drained if not (hold_timed_tag_spend and _has_timed_tag_spend(update))]
+        updates: Final = [update for update in combined if not (hold_timed_tag_spend and _has_timed_tag_spend(update))]
         await self._emit_new_item_added_to_queue_event(queue_size=self.update_queue.qsize())
-        if len(drained) > 0:
+        if len(combined) > 0:
             verbose_db_logger.info(
                 "Spend tracking - flushed %d spend update items from in-memory queue",
-                len(drained),
+                len(combined),
             )
         verbose_db_logger.debug("Aggregating updates by entity type: %s", updates)
         return self.get_aggregated_db_spend_update_transactions(updates)
 
-    async def flush_held_tag_spend(self, read_tag_creation_times: ReadTagCreationTimes) -> DBSpendUpdateTransactions:
-        """The held tag spend, aggregated, less what was billed before its tag's row was created: that spend
-        would otherwise be added to a row that is meant to start at zero. All of it is kept when the creation
-        times cannot be read within ``TAG_CREATION_READ_TIMEOUT_SECONDS``."""
+    def restore_held_tag_spend(self, items: Sequence[SpendUpdateQueueItem]) -> int:
+        """Restore timed tag spend items with their original billing timestamps for retry on the next tick."""
+        if not items:
+            return 0
+        self._held_tag_spend = (*items, *self._held_tag_spend)
+        return len(items)
+
+    async def flush_held_tag_spend_with_items(
+        self, read_tag_creation_times: ReadTagCreationTimes
+    ) -> tuple[DBSpendUpdateTransactions, tuple[SpendUpdateQueueItem, ...]]:
+        """Flush held timed tag spend and return both aggregated transactions and the raw timed items."""
         held: Final = self._held_tag_spend
         self._held_tag_spend = ()
         if not held:
-            return self.get_aggregated_db_spend_update_transactions([])
+            return self.get_aggregated_db_spend_update_transactions([]), ()
         try:
             created_at: Final = await asyncio.wait_for(
                 read_tag_creation_times(tuple(sorted({update.get("entity_id") or "" for update in held}))),
@@ -99,10 +156,20 @@ class SpendUpdateQueue(BaseUpdateQueue):
             raise
         except Exception as e:  # noqa: BLE001  # a failed or slow read must not lose the held spend
             verbose_db_logger.warning("Spend tracking - could not read tag creation times, keeping all: %s", e)
-            return self.get_aggregated_db_spend_update_transactions(list(held))
-        return self.get_aggregated_db_spend_update_transactions(
-            [counted for update in held if (counted := _since_tag_creation(update, created_at)) is not None]
+            return self.get_aggregated_db_spend_update_transactions(list(held)), held
+        return (
+            self.get_aggregated_db_spend_update_transactions(
+                [counted for update in held if (counted := _since_tag_creation(update, created_at)) is not None]
+            ),
+            held,
         )
+
+    async def flush_held_tag_spend(self, read_tag_creation_times: ReadTagCreationTimes) -> DBSpendUpdateTransactions:
+        """The held tag spend, aggregated, less what was billed before its tag's row was created: that spend
+        would otherwise be added to a row that is meant to start at zero. All of it is kept when the creation
+        times cannot be read within ``TAG_CREATION_READ_TIMEOUT_SECONDS``."""
+        transactions, _ = await self.flush_held_tag_spend_with_items(read_tag_creation_times)
+        return transactions
 
     async def add_update(self, update: SpendUpdateQueueItem):
         """Enqueue an update to the spend update queue"""
@@ -116,6 +183,27 @@ class SpendUpdateQueue(BaseUpdateQueue):
             )
             await self.aggregate_queue_updates()
         await self._emit_new_item_added_to_queue_event(queue_size=self.update_queue.qsize())
+
+    def restore_requeued_db_spend_update_transactions(
+        self,
+        transactions: DBSpendUpdateTransactions,
+    ) -> int:
+        """Store uncommitted aggregated entity spend updates outside the bounded queue for the next tick."""
+        items: Final = tuple(_iter_requeue_items(transactions))
+        if not items:
+            return 0
+        self._requeued_spend = tuple(self._get_aggregated_spend_update_queue_item([*self._requeued_spend, *items]))
+        return len(items)
+
+    async def requeue_db_spend_update_transactions(
+        self,
+        transactions: DBSpendUpdateTransactions,
+    ) -> int:
+        """Re-enqueue uncommitted aggregated entity spend updates for retry on the next tick."""
+        restored: Final = self.restore_requeued_db_spend_update_transactions(transactions)
+        if restored:
+            await self._emit_new_item_added_to_queue_event(queue_size=self.update_queue.qsize())
+        return restored
 
     async def aggregate_queue_updates(self):
         """Concatenate all updates in the queue to reduce the size of in-memory queue"""
@@ -243,28 +331,7 @@ class SpendUpdateQueue(BaseUpdateQueue):
             ),
         )
 
-        # Map entity types to their corresponding transaction dictionary keys
-        entity_type_to_dict_key: Final = {
-            Litellm_EntityType.USER: "user_list_transactions",
-            Litellm_EntityType.END_USER: "end_user_list_transactions",
-            Litellm_EntityType.KEY: "key_list_transactions",
-            Litellm_EntityType.TEAM: "team_list_transactions",
-            Litellm_EntityType.TEAM_MEMBER: "team_member_list_transactions",
-            Litellm_EntityType.ORGANIZATION: "org_list_transactions",
-            Litellm_EntityType.ORGANIZATION_MEMBER: "org_member_list_transactions",
-            Litellm_EntityType.PROJECT: "project_list_transactions",
-            Litellm_EntityType.TAG: "tag_list_transactions",
-            Litellm_EntityType.AGENT: "agent_list_transactions",
-            Litellm_EntityType.MODEL_ACCESS_GROUP: "model_access_group_list_transactions",
-            Litellm_EntityType.CUSTOMER_ORG: "customer_org_list_transactions",
-            Litellm_EntityType.CUSTOMER_TEAM: "customer_team_list_transactions",
-            Litellm_EntityType.CUSTOMER_MEMBER: "customer_member_list_transactions",
-            Litellm_EntityType.APP: "app_list_transactions",
-            Litellm_EntityType.APP_GROUP: "app_group_list_transactions",
-            Litellm_EntityType.APP_GROUP_CUSTOMER_ORG: "app_group_customer_org_list_transactions",
-            Litellm_EntityType.APP_CUSTOMER_ORG: "app_customer_org_list_transactions",
-            Litellm_EntityType.APP_CUSTOMER_MEMBER: "app_customer_member_list_transactions",
-        }
+        entity_type_to_dict_key: Final = _ENTITY_TYPE_TO_DICT_KEY
 
         for update in updates:
             entity_type = update.get("entity_type")

@@ -6959,3 +6959,319 @@ async def test_update_database_conforms_post_logging_payload_overrides() -> None
     assert queued_row["spend"] == 0
     assert queued_row["team_id"] is None
     assert queued_row["organization_id"] is None
+
+
+class _FakeTableBatch:
+    def __init__(self, tx: "_FakeEntityTx", table: str) -> None:
+        self._tx = tx
+        self._table = table
+
+    def update_many(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> None:
+        self._tx.stage(self._table, dict(where), dict(data))
+
+
+class _FakeTagReadTable:
+    def __init__(self, created_at_by_tag: Mapping[str, datetime]) -> None:
+        self._created_at_by_tag = created_at_by_tag
+
+    async def find_many(self, *, where: Mapping[str, object]) -> list[object]:
+        tag_filter = where.get("tag_name")
+        names = tag_filter.get("in", ()) if isinstance(tag_filter, Mapping) else ()
+        return [
+            type("_TagRow", (), {"tag_name": name, "created_at": self._created_at_by_tag[name]})()
+            for name in names
+            if name in self._created_at_by_tag
+        ]
+
+
+class _FakeEntityBatchContext:
+    def __init__(self, tx: "_FakeEntityTx") -> None:
+        self._tx = tx
+
+    async def __aenter__(self) -> "_FakeEntityBatchContext":
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> bool:
+        return False
+
+    def __getattr__(self, name: str) -> _FakeTableBatch:
+        return _FakeTableBatch(self._tx, name)
+
+
+class _FakeEntityTx:
+    def __init__(self, db: "_EntitySpendFakeDB") -> None:
+        self._db = db
+        self._staged: list[tuple[str, dict[str, object], dict[str, object]]] = []
+
+    def stage(self, table: str, where: dict[str, object], data: dict[str, object]) -> None:
+        self._staged.append((table, where, data))
+
+    async def __aenter__(self) -> "_FakeEntityTx":
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> bool:
+        if exc_type is not None:
+            self._staged.clear()
+            return False
+        for table, _, _ in self._staged:
+            if self._db.failing_entity_table == table:
+                self._staged.clear()
+                raise (
+                    self._db.entity_failure if self._db.entity_failure is not None else httpx.ConnectError("refused")
+                )
+        self._db.entity_updates.extend(self._staged)
+        self._staged.clear()
+        return False
+
+    async def query_raw(self, query: str, *args: object) -> list[dict[str, object]]:
+        return await self._db.query_raw(query, *args)
+
+    async def execute_raw(self, query: str, *args: object) -> int:
+        return await self._db.execute_raw(query, *args)
+
+    def batch_(self) -> _FakeEntityBatchContext:
+        return _FakeEntityBatchContext(self)
+
+
+class _EntitySpendFakeDB(_DailySpendFakeDB):
+    def __init__(
+        self,
+        *,
+        failing_entity_table: str | None = None,
+        entity_failure: BaseException | None = None,
+        tag_created_at: Mapping[str, datetime] | None = None,
+    ) -> None:
+        super().__init__(failing_table=None)
+        self.failing_entity_table = failing_entity_table
+        self.entity_failure = entity_failure
+        self.entity_updates: list[tuple[str, dict[str, object], dict[str, object]]] = []
+        self.litellm_tagtable = _FakeTagReadTable(tag_created_at or {})
+
+    def tx(self, timeout: object = None) -> _FakeEntityTx:
+        return _FakeEntityTx(self)
+
+
+def _entity_spend_increments(db: _EntitySpendFakeDB, table: str, id_field: str) -> list[tuple[object, object]]:
+    increments: list[tuple[object, object]] = []
+    for recorded_table, where, data in db.entity_updates:
+        if recorded_table != table:
+            continue
+        spend = data.get("spend")
+        increment = spend.get("increment") if isinstance(spend, Mapping) else None
+        increments.append((where[id_field], increment))
+    return increments
+
+
+@pytest.mark.asyncio
+async def test_failed_main_spend_commit_requeues_uncommitted_entities_and_flushes_other_queues() -> None:
+    """Without the Redis transaction buffer, a failed main entity spend commit must restore
+    only the uncommitted entity tables for the next tick without double-counting already
+    committed tables or blocking the daily spend queues from flushing."""
+    db_writer: Final = DBSpendUpdateWriter()
+    await db_writer.spend_update_queue.add_update(
+        {"entity_type": Litellm_EntityType.TEAM, "entity_id": "team-1", "response_cost": 0.25}
+    )
+    await db_writer.spend_update_queue.add_update(
+        {"entity_type": Litellm_EntityType.USER, "entity_id": "user-1", "response_cost": 0.4}
+    )
+    await db_writer.spend_update_queue.add_update(
+        {"entity_type": Litellm_EntityType.KEY, "entity_id": "key-1", "response_cost": 0.4}
+    )
+    await db_writer.daily_spend_update_queue.add_update({"user-key": _daily_txn(user_id="user-1")})
+
+    db: Final = _EntitySpendFakeDB(
+        failing_entity_table="litellm_usertable",
+        entity_failure=httpx.ConnectError("refused"),
+    )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.failure_handler = AsyncMock()
+
+    await db_writer._commit_spend_updates_to_db_without_redis_buffer(
+        prisma_client=_WindowSpendFakePrisma(db),
+        n_retry_times=0,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+
+    assert _entity_spend_increments(db, "litellm_teamtable", "team_id") == [("team-1", 0.25)]
+    assert _entity_spend_increments(db, "litellm_usertable", "user_id") == []
+    assert _entity_spend_increments(db, "litellm_verificationtoken", "token") == []
+    assert len(_daily_upserts(db, "LiteLLM_DailyUserSpend")) == 1
+
+    db.failing_entity_table = None
+    await db_writer._commit_spend_updates_to_db_without_redis_buffer(
+        prisma_client=_WindowSpendFakePrisma(db),
+        n_retry_times=0,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+
+    assert _entity_spend_increments(db, "litellm_teamtable", "team_id") == [("team-1", 0.25)]
+    assert _entity_spend_increments(db, "litellm_usertable", "user_id") == [("user-1", 0.4)]
+    assert _entity_spend_increments(db, "litellm_verificationtoken", "token") == [("key-1", 0.4)]
+    assert db_writer.spend_update_queue.update_queue.empty()
+
+
+@pytest.mark.parametrize(("failure", "safe_to_resend"), _REQUEUE_SAFETY_CASES)
+@pytest.mark.asyncio
+async def test_failed_main_spend_commit_respects_requeue_safety_for_in_flight_table(
+    failure: Exception, safe_to_resend: bool
+) -> None:
+    """An ambiguous or rejected failure on one entity table drops only that in-flight table
+    while still re-queuing subsequent untouched tables for the next tick."""
+    db_writer: Final = DBSpendUpdateWriter()
+    await db_writer.spend_update_queue.add_update(
+        {"entity_type": Litellm_EntityType.TEAM, "entity_id": "team-1", "response_cost": 0.2}
+    )
+    await db_writer.spend_update_queue.add_update(
+        {"entity_type": Litellm_EntityType.USER, "entity_id": "user-1", "response_cost": 0.5}
+    )
+    await db_writer.spend_update_queue.add_update(
+        {"entity_type": Litellm_EntityType.KEY, "entity_id": "key-1", "response_cost": 0.5}
+    )
+    db: Final = _EntitySpendFakeDB(
+        failing_entity_table="litellm_usertable",
+        entity_failure=failure,
+    )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.failure_handler = AsyncMock()
+
+    await db_writer._commit_spend_updates_to_db_without_redis_buffer(
+        prisma_client=_WindowSpendFakePrisma(db),
+        n_retry_times=0,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    db.failing_entity_table = None
+    await db_writer._commit_spend_updates_to_db_without_redis_buffer(
+        prisma_client=_WindowSpendFakePrisma(db),
+        n_retry_times=0,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+
+    assert _entity_spend_increments(db, "litellm_teamtable", "team_id") == [("team-1", 0.2)]
+    assert _entity_spend_increments(db, "litellm_usertable", "user_id") == ([("user-1", 0.5)] if safe_to_resend else [])
+    assert _entity_spend_increments(db, "litellm_verificationtoken", "token") == [("key-1", 0.5)]
+    assert db_writer.spend_update_queue.update_queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_failed_held_tag_spend_commit_requeues_for_next_tick() -> None:
+    """Timed tag spend drained by flush_held_tag_spend must also be re-queued when its DB commit fails."""
+    db_writer: Final = DBSpendUpdateWriter()
+    tag_created: Final = datetime(2026, 8, 1, 12, 0, 0, tzinfo=timezone.utc)
+    billed_after: Final = datetime(2026, 8, 1, 12, 5, 0, tzinfo=timezone.utc)
+    await db_writer.spend_update_queue.add_update(
+        {
+            "entity_type": Litellm_EntityType.TAG,
+            "entity_id": "late-tag",
+            "response_cost": 0.3,
+            "billed_at": billed_after,
+        }
+    )
+    db: Final = _EntitySpendFakeDB(
+        failing_entity_table="litellm_tagtable",
+        entity_failure=httpx.ConnectError("refused"),
+        tag_created_at={"late-tag": tag_created},
+    )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.failure_handler = AsyncMock()
+
+    await db_writer._commit_spend_updates_to_db_without_redis_buffer(
+        prisma_client=_WindowSpendFakePrisma(db),
+        n_retry_times=0,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    assert _entity_spend_increments(db, "litellm_tagtable", "tag_name") == []
+
+    db.failing_entity_table = None
+    await db_writer._commit_spend_updates_to_db_without_redis_buffer(
+        prisma_client=_WindowSpendFakePrisma(db),
+        n_retry_times=0,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    assert _entity_spend_increments(db, "litellm_tagtable", "tag_name") == [("late-tag", 0.3)]
+    assert db_writer.spend_update_queue.update_queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_failed_held_tag_spend_preserves_timestamps_across_tag_recreation() -> None:
+    """Retrying a failed held tag spend must keep its original billing timestamps so a recreated tag is not charged."""
+    db_writer: Final = DBSpendUpdateWriter()
+    initial_created: Final = datetime(2026, 8, 1, 12, 0, 0, tzinfo=timezone.utc)
+    billed_at: Final = datetime(2026, 8, 1, 12, 5, 0, tzinfo=timezone.utc)
+    recreated_at: Final = datetime(2026, 8, 1, 12, 10, 0, tzinfo=timezone.utc)
+
+    await db_writer.spend_update_queue.add_update(
+        {
+            "entity_type": Litellm_EntityType.TAG,
+            "entity_id": "recreated-tag",
+            "response_cost": 0.45,
+            "billed_at": billed_at,
+        }
+    )
+    db: Final = _EntitySpendFakeDB(
+        failing_entity_table="litellm_tagtable",
+        entity_failure=httpx.ConnectError("refused"),
+        tag_created_at={"recreated-tag": initial_created},
+    )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.failure_handler = AsyncMock()
+
+    await db_writer._commit_spend_updates_to_db_without_redis_buffer(
+        prisma_client=_WindowSpendFakePrisma(db),
+        n_retry_times=0,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    assert _entity_spend_increments(db, "litellm_tagtable", "tag_name") == []
+
+    # Tag is deleted and recreated after the original billing timestamp before the retry tick runs.
+    db.failing_entity_table = None
+    db.litellm_tagtable = _FakeTagReadTable({"recreated-tag": recreated_at})
+    await db_writer._commit_spend_updates_to_db_without_redis_buffer(
+        prisma_client=_WindowSpendFakePrisma(db),
+        n_retry_times=0,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    assert _entity_spend_increments(db, "litellm_tagtable", "tag_name") == []
+
+
+@pytest.mark.asyncio
+async def test_cancelled_main_spend_commit_restores_untouched_tables_and_reraises() -> None:
+    """Cancellation during one table commit must still restore untouched subsequent tables and re-raise."""
+    db_writer: Final = DBSpendUpdateWriter()
+    await db_writer.spend_update_queue.add_update(
+        {"entity_type": Litellm_EntityType.TEAM, "entity_id": "team-1", "response_cost": 0.2}
+    )
+    await db_writer.spend_update_queue.add_update(
+        {"entity_type": Litellm_EntityType.USER, "entity_id": "user-1", "response_cost": 0.5}
+    )
+    await db_writer.spend_update_queue.add_update(
+        {"entity_type": Litellm_EntityType.KEY, "entity_id": "key-1", "response_cost": 0.5}
+    )
+    db: Final = _EntitySpendFakeDB(
+        failing_entity_table="litellm_usertable",
+        entity_failure=asyncio.CancelledError(),
+    )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.failure_handler = AsyncMock()
+
+    with pytest.raises(asyncio.CancelledError):
+        await db_writer._commit_spend_updates_to_db_without_redis_buffer(
+            prisma_client=_WindowSpendFakePrisma(db),
+            n_retry_times=0,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+
+    assert _entity_spend_increments(db, "litellm_teamtable", "team_id") == [("team-1", 0.2)]
+    assert _entity_spend_increments(db, "litellm_usertable", "user_id") == []
+    assert _entity_spend_increments(db, "litellm_verificationtoken", "token") == []
+
+    db.failing_entity_table = None
+    db.entity_failure = None
+    await db_writer._commit_spend_updates_to_db_without_redis_buffer(
+        prisma_client=_WindowSpendFakePrisma(db),
+        n_retry_times=0,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+
+    assert _entity_spend_increments(db, "litellm_teamtable", "team_id") == [("team-1", 0.2)]
+    assert _entity_spend_increments(db, "litellm_usertable", "user_id") == []
+    assert _entity_spend_increments(db, "litellm_verificationtoken", "token") == [("key-1", 0.5)]

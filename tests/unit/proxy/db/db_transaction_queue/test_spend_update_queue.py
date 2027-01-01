@@ -514,3 +514,78 @@ async def test_tag_flush_cancelled_during_the_tag_read_keeps_the_tag_spend_for_t
 
     again: Final = await spend_queue.flush_held_tag_spend(_only_late_tag_exists)
     assert again["tag_list_transactions"] == {}
+
+
+@pytest.mark.asyncio
+async def test_requeue_db_spend_update_transactions_restores_every_entity_type(
+    spend_queue: SpendUpdateQueue,
+) -> None:
+    initial_updates: Final[list[SpendUpdateQueueItem]] = [
+        {"entity_type": Litellm_EntityType.ORGANIZATION, "entity_id": "org-1", "response_cost": 0.1},
+        {"entity_type": Litellm_EntityType.ORGANIZATION_MEMBER, "entity_id": "org-1:user-1", "response_cost": 0.2},
+        {"entity_type": Litellm_EntityType.TEAM, "entity_id": "team-1", "response_cost": 0.3},
+        {"entity_type": Litellm_EntityType.USER, "entity_id": "user-1", "response_cost": 0.4},
+        {"entity_type": Litellm_EntityType.END_USER, "entity_id": "eu-1", "response_cost": 0.5},
+        {
+            "entity_type": Litellm_EntityType.TEAM_MEMBER,
+            "entity_id": "team_id::team-1::user_id::user-1",
+            "response_cost": 0.6,
+        },
+        {"entity_type": Litellm_EntityType.KEY, "entity_id": "key-1", "response_cost": 0.7},
+        {"entity_type": Litellm_EntityType.PROJECT, "entity_id": "proj-1", "response_cost": 0.8},
+        {"entity_type": Litellm_EntityType.TAG, "entity_id": "tag-1", "response_cost": 0.9},
+        {"entity_type": Litellm_EntityType.AGENT, "entity_id": "agent-1", "response_cost": 1.0},
+        {"entity_type": Litellm_EntityType.MODEL_ACCESS_GROUP, "entity_id": "mag-1", "response_cost": 1.1},
+        {"entity_type": Litellm_EntityType.CUSTOMER_ORG, "entity_id": "corg-1", "response_cost": 1.2},
+        {"entity_type": Litellm_EntityType.CUSTOMER_TEAM, "entity_id": "cteam-1", "response_cost": 1.3},
+        {"entity_type": Litellm_EntityType.CUSTOMER_MEMBER, "entity_id": "cmem-1", "response_cost": 1.4},
+        {"entity_type": Litellm_EntityType.APP_GROUP, "entity_id": "ag-1", "response_cost": 1.5},
+        {"entity_type": Litellm_EntityType.APP_GROUP_CUSTOMER_ORG, "entity_id": "ag-1:corg-1", "response_cost": 1.6},
+        {"entity_type": Litellm_EntityType.APP, "entity_id": "app-1", "response_cost": 1.7},
+        {"entity_type": Litellm_EntityType.APP_CUSTOMER_ORG, "entity_id": "app-1:corg-1", "response_cost": 1.8},
+        {"entity_type": Litellm_EntityType.APP_CUSTOMER_MEMBER, "entity_id": "app-1:cmem-1", "response_cost": 1.9},
+    ]
+    for item in initial_updates:
+        await spend_queue.add_update(item)
+
+    drained: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions()
+    requeued_count: Final = await spend_queue.requeue_db_spend_update_transactions(drained)
+    assert requeued_count == len(initial_updates)
+
+    await spend_queue.add_update({"entity_type": Litellm_EntityType.KEY, "entity_id": "key-1", "response_cost": 0.3})
+    redrained: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions()
+    assert redrained["key_list_transactions"] == {"key-1": pytest.approx(1.0)}
+    for key, expected in drained.items():
+        if key == "key_list_transactions":
+            continue
+        assert redrained.get(key) == expected
+
+
+@pytest.mark.asyncio
+async def test_requeue_db_spend_update_transactions_does_not_deadlock_when_bounded_queue_is_full() -> None:
+    """Requeuing failed batches must not block even when producers fill the bounded asyncio.Queue with distinct entities."""
+    spend_queue: Final = SpendUpdateQueue()
+    spend_queue.update_queue = asyncio.Queue(maxsize=2)
+    spend_queue.MAX_SIZE_IN_MEMORY_QUEUE = 2
+
+    await spend_queue.add_update({"entity_type": Litellm_EntityType.USER, "entity_id": "u-1", "response_cost": 0.4})
+    await spend_queue.add_update({"entity_type": Litellm_EntityType.KEY, "entity_id": "k-1", "response_cost": 0.4})
+    failed_batch: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions()
+
+    # Producers refill the bounded queue to capacity with distinct entity IDs (aggregation frees 0 slots).
+    spend_queue.update_queue.put_nowait(
+        {"entity_type": Litellm_EntityType.USER, "entity_id": "u-2", "response_cost": 0.6}
+    )
+    spend_queue.update_queue.put_nowait(
+        {"entity_type": Litellm_EntityType.KEY, "entity_id": "k-2", "response_cost": 0.6}
+    )
+
+    requeued: Final = await asyncio.wait_for(
+        spend_queue.requeue_db_spend_update_transactions(failed_batch),
+        timeout=1.0,
+    )
+    assert requeued == 2
+
+    next_batch: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions()
+    assert next_batch["user_list_transactions"] == {"u-1": pytest.approx(0.4), "u-2": pytest.approx(0.6)}
+    assert next_batch["key_list_transactions"] == {"k-1": pytest.approx(0.4), "k-2": pytest.approx(0.6)}
